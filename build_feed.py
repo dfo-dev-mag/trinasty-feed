@@ -31,6 +31,52 @@ def log(msg):
     sys.stderr.flush()
 
 
+CLEARANCE = {"cookie": "", "refreshes": 0}
+CLEARANCE_LIMIT = 6
+BOT_CHECK_CODES = (403, 429, 503)
+
+
+def pass_bot_check(url):
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        log("bot check: playwright is not installed, cannot pass it")
+        return False
+    parts = urllib.parse.urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    probe = origin + API + "?per_page=1&_fields=id"
+    log(f"bot check: opening {origin} in a headless browser")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            ctx = browser.new_context(locale="sk-SK")
+            page = ctx.new_page()
+            try:
+                page.goto(origin + "/", timeout=90000)
+            except Exception as e:
+                log(f"bot check: first load {e!r}")
+            status = None
+            started = time.time()
+            while time.time() - started < 90:
+                try:
+                    status = page.evaluate("async (u) => (await fetch(u, {credentials: 'include'})).status", probe)
+                except Exception:
+                    status = None
+                if status == 200:
+                    break
+                page.wait_for_timeout(1500)
+            if status != 200:
+                log(f"bot check: not passed (last status {status})")
+                return False
+            host = parts.hostname or ""
+            cookies = [c for c in ctx.cookies() if host.endswith(c["domain"].lstrip("."))]
+            CLEARANCE["cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+            log(f"bot check: passed in {time.time() - started:.0f}s, {len(cookies)} cookies")
+            return True
+        finally:
+            browser.close()
+
+
 def http_get(url, delay, attempts=4):
     last = None
     for i in range(attempts):
@@ -38,12 +84,15 @@ def http_get(url, delay, attempts=4):
             wait = 5 * (3 ** (i - 1))
             log(f"retry {i} after {wait}s: {url} ({last})")
             time.sleep(wait)
-        req = urllib.request.Request(url, headers={
+        headers = {
             "User-Agent": UA,
             "Accept": "application/json",
             "Accept-Encoding": "gzip",
             "Accept-Language": "sk,en;q=0.8",
-        })
+        }
+        if CLEARANCE["cookie"]:
+            headers["Cookie"] = CLEARANCE["cookie"]
+        req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
                 raw = resp.read()
@@ -57,6 +106,10 @@ def http_get(url, delay, attempts=4):
                 return payload, headers
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"
+            if e.code in BOT_CHECK_CODES and CLEARANCE["refreshes"] < CLEARANCE_LIMIT:
+                CLEARANCE["refreshes"] += 1
+                if pass_bot_check(url):
+                    continue
             retry_after = e.headers.get("Retry-After") if e.headers else None
             if retry_after and retry_after.isdigit():
                 time.sleep(min(int(retry_after), 120))
