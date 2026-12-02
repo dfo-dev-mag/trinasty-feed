@@ -24,6 +24,7 @@ TEXT_IN_STOCK = "Skladom"
 TEXT_BACKORDER = "Na objednávku"
 TEXT_OUT_OF_STOCK = "Nie je skladom"
 LABEL_SALE = "Akcia"
+PARAM_SKIP = {"doplnková služba", "typ police"}
 
 
 def log(msg):
@@ -31,50 +32,19 @@ def log(msg):
     sys.stderr.flush()
 
 
-CLEARANCE = {"cookie": "", "refreshes": 0}
-CLEARANCE_LIMIT = 6
-BOT_CHECK_CODES = (403, 429, 503)
-
-
-def pass_bot_check(url):
+def error_reason(e):
     try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        log("bot check: playwright is not installed, cannot pass it")
-        return False
-    parts = urllib.parse.urlsplit(url)
-    origin = f"{parts.scheme}://{parts.netloc}"
-    probe = origin + API + "?per_page=1&_fields=id"
-    log(f"bot check: opening {origin} in a headless browser")
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        try:
-            ctx = browser.new_context(locale="sk-SK")
-            page = ctx.new_page()
-            try:
-                page.goto(origin + "/", timeout=90000)
-            except Exception as e:
-                log(f"bot check: first load {e!r}")
-            status = None
-            started = time.time()
-            while time.time() - started < 90:
-                try:
-                    status = page.evaluate("async (u) => (await fetch(u, {credentials: 'include'})).status", probe)
-                except Exception:
-                    status = None
-                if status == 200:
-                    break
-                page.wait_for_timeout(1500)
-            if status != 200:
-                log(f"bot check: not passed (last status {status})")
-                return False
-            host = parts.hostname or ""
-            cookies = [c for c in ctx.cookies() if host.endswith(c["domain"].lstrip("."))]
-            CLEARANCE["cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-            log(f"bot check: passed in {time.time() - started:.0f}s, {len(cookies)} cookies")
-            return True
-        finally:
-            browser.close()
+        raw = e.read(200000)
+        if (e.headers.get("Content-Encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        text = raw.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    if "SpamFireWall" in text or "ct_sfw_pass_key" in text:
+        return "CleanTalk SpamFireWall blocked this IP, the shop has to allow it"
+    if "Kontrolujeme" in text:
+        return "hosting browser check blocked this IP, the shop has to allow it"
+    return SPACES.sub(" ", TAG_ANY.sub(" ", TAG_BLOCK.sub(" ", text))).strip()[:150]
 
 
 def http_get(url, delay, attempts=4):
@@ -84,15 +54,12 @@ def http_get(url, delay, attempts=4):
             wait = 5 * (3 ** (i - 1))
             log(f"retry {i} after {wait}s: {url} ({last})")
             time.sleep(wait)
-        headers = {
+        req = urllib.request.Request(url, headers={
             "User-Agent": UA,
             "Accept": "application/json",
             "Accept-Encoding": "gzip",
             "Accept-Language": "sk,en;q=0.8",
-        }
-        if CLEARANCE["cookie"]:
-            headers["Cookie"] = CLEARANCE["cookie"]
-        req = urllib.request.Request(url, headers=headers)
+        })
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
                 raw = resp.read()
@@ -105,11 +72,8 @@ def http_get(url, delay, attempts=4):
                 time.sleep(delay)
                 return payload, headers
         except urllib.error.HTTPError as e:
-            last = f"HTTP {e.code}"
-            if e.code in BOT_CHECK_CODES and CLEARANCE["refreshes"] < CLEARANCE_LIMIT:
-                CLEARANCE["refreshes"] += 1
-                if pass_bot_check(url):
-                    continue
+            reason = error_reason(e)
+            last = f"HTTP {e.code}: {reason}" if reason else f"HTTP {e.code}"
             retry_after = e.headers.get("Retry-After") if e.headers else None
             if retry_after and retry_after.isdigit():
                 time.sleep(min(int(retry_after), 120))
@@ -429,6 +393,16 @@ def el(tag, value):
     return f"<{tag}>{escape(str(value))}</{tag}>" if value not in (None, "") else ""
 
 
+def magrano_params(params):
+    out = []
+    for key, value in params:
+        if key.lower() in PARAM_SKIP:
+            continue
+        if (key, value) not in out:
+            out.append((key, value))
+    return out
+
+
 def render_magrano(it):
     parts = ["<PRODUCT>", el("ITEM_ID", it["id"]), el("TITLE", it["title"]), "<CATEGORIES>"]
     for cat_id, path in it["categories"]:
@@ -449,10 +423,8 @@ def render_magrano(it):
     if it["group_id"]:
         parts.append(el("ITEM_GROUP_ID", it["group_id"]))
         parts.append(el("GROUP_TITLE", it["group_title"]))
-    parts.append(el("DESCRIPTION", it["description"]))
-    params = list(it["params"])
-    if it["sku"]:
-        params.insert(0, ("SKU", it["sku"]))
+    parts.append(el("DESCRIPTION", "\n".join(x for x in (it["description"], it["sku"]) if x)))
+    params = magrano_params(it["params"])
     if params:
         parts.append("<PARAMS>" + "".join("<PARAM>" + el("PARAM_KEY", k) + el("PARAM_VALUE", v) + "</PARAM>" for k, v in params) + "</PARAMS>")
     parts.append("</PRODUCT>")
